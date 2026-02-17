@@ -109,6 +109,7 @@ type testServerOptions struct {
 	DirectUpload       bool
 	Probe              *api.Probe
 
+	Nonce           []byte
 	Overlay         swarm.Address
 	PublicKey       ecdsa.PublicKey
 	PSSPublicKey    ecdsa.PublicKey
@@ -224,6 +225,7 @@ func newTestServer(t *testing.T, o testServerOptions) (*http.Client, *websocket.
 	testutil.CleanupCloser(t, o.RedistributionAgent)
 
 	s.SetSwarmAddress(&o.Overlay)
+	s.SetOverlayNonce(o.Nonce)
 	s.SetProbe(o.Probe)
 
 	noOpTracer, tracerCloser, _ := tracing.NewTracer(&tracing.Options{

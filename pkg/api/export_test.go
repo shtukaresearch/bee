@@ -99,6 +99,7 @@ type (
 	StakeTransactionReponse           = stakeTransactionReponse
 	StatusSnapshotResponse            = statusSnapshotResponse
 	StatusResponse                    = statusResponse
+	NonceResponse                     = nonceResponse
 )
 
 var (

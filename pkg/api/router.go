@@ -114,6 +114,10 @@ func (s *Service) mountTechnicalDebug() {
 		"GET": http.HandlerFunc(s.addressesHandler),
 	})
 
+	s.router.Handle("/nonce", jsonhttp.MethodHandler{
+		"GET": http.HandlerFunc(s.nonceGetHandler),
+	})
+
 	s.router.Handle("/chainstate", jsonhttp.MethodHandler{
 		"GET": http.HandlerFunc(s.chainStateHandler),
 	})

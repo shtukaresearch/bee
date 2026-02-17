@@ -178,6 +178,7 @@ type Service struct {
 	quit chan struct{}
 
 	overlay           *swarm.Address
+	overlayNonce      []byte
 	publicKey         ecdsa.PublicKey
 	pssPublicKey      ecdsa.PublicKey
 	ethereumAddress   common.Address
@@ -234,6 +235,12 @@ func (s *Service) SetP2P(p2p p2p.DebugService) {
 func (s *Service) SetSwarmAddress(addr *swarm.Address) {
 	if s != nil {
 		s.overlay = addr
+	}
+}
+
+func (s *Service) SetOverlayNonce(nonce []byte) {
+	if s != nil {
+		s.overlayNonce = nonce
 	}
 }
 

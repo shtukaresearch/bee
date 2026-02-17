@@ -480,6 +480,7 @@ func NewBee(
 		apiService.SetProbe(probe)
 		apiService.SetIsWarmingUp(true)
 		apiService.SetSwarmAddress(&swarmAddress)
+		apiService.SetOverlayNonce(nonce)
 
 		apiServer := &http.Server{
 			IdleTimeout:       30 * time.Second,
