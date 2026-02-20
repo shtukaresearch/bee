@@ -76,6 +76,8 @@ password-file: "/var/lib/bee/password"
 # redistribution-address: ""
 ## reserve capacity doubling
 # reserve-capacity-doubling: 0
+## maximum chunks per second for pull syncing
+# max-chunks-per-second: 1000
 ## ENS compatible API endpoint for a TLD and with contract address, can be repeated, format [tld:][contract-addr@]url
 # resolver-options: []
 ## forces the node to resync postage contract data

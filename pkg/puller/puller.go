@@ -45,7 +45,8 @@ const (
 )
 
 type Options struct {
-	Bins uint8
+	Bins               uint8
+	MaxChunksPerSecond int
 }
 
 type Puller struct {
@@ -91,6 +92,10 @@ func New(
 	if o.Bins != 0 {
 		bins = o.Bins
 	}
+	chunksPerSecond := o.MaxChunksPerSecond
+	if chunksPerSecond <= 0 {
+		chunksPerSecond = maxChunksPerSecond
+	}
 	p := &Puller{
 		base:        addr,
 		statestore:  stateStore,
@@ -104,7 +109,7 @@ func New(
 		blockLister: blockLister,
 		rate:        rate.New(DefaultHistRateWindow),
 		cancel:      func() { /* Noop, since the context is initialized in the Start(). */ },
-		limiter:     ratelimit.NewLimiter(ratelimit.Every(time.Second/maxChunksPerSecond), maxChunksPerSecond),
+		limiter:     ratelimit.NewLimiter(ratelimit.Every(time.Second/time.Duration(chunksPerSecond)), chunksPerSecond),
 	}
 
 	return p
