@@ -7,7 +7,12 @@ package storer
 import (
 	"github.com/ethersphere/bee/v2/pkg/storer/internal/events"
 	"github.com/ethersphere/bee/v2/pkg/storer/internal/reserve"
+	"github.com/ethersphere/bee/v2/pkg/swarm"
 )
+
+func (db *DB) BaseAddr() swarm.Address {
+	return db.baseAddr
+}
 
 func (db *DB) Reserve() *reserve.Reserve {
 	return db.reserve
@@ -34,4 +39,9 @@ func (db *DB) WaitForBgCacheWorkers() (unblock func()) {
 
 func DefaultOptions() *Options {
 	return defaultOptions()
+}
+
+// AddReserveSize adjusts the reserve's in-memory size counter. For testing only.
+func (db *DB) AddReserveSize(delta int64) {
+	db.reserve.AddSize(delta)
 }

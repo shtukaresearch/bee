@@ -20,15 +20,22 @@ import (
 	"github.com/ethersphere/bee/v2/pkg/bmt"
 	"github.com/ethersphere/bee/v2/pkg/cac"
 	"github.com/ethersphere/bee/v2/pkg/postage"
+	"github.com/ethersphere/bee/v2/pkg/sharky"
 	"github.com/ethersphere/bee/v2/pkg/soc"
 	chunk "github.com/ethersphere/bee/v2/pkg/storage/testing"
 	"github.com/ethersphere/bee/v2/pkg/storer/internal/chunkstamp"
+	"github.com/ethersphere/bee/v2/pkg/storer/internal/chunkstore"
 	"github.com/ethersphere/bee/v2/pkg/storer/internal/reserve"
 	"github.com/ethersphere/bee/v2/pkg/swarm"
 	"golang.org/x/sync/errgroup"
 )
 
 const SampleSize = 16
+
+// maxChunksPerBucket is the maximum number of chunks in a single bucket
+// during shard-sequential sampling. Buckets are formed by splitting each
+// shard's slot-sorted chunks into fixed-size groups.
+const maxChunksPerBucket = 1 << 16
 
 type SampleItem struct {
 	TransformedAddress swarm.Address
@@ -275,6 +282,277 @@ func (db *DB) ReserveSample(
 	db.logger.Info("reserve sampler finished", "duration", time.Since(t), "storage_radius", committedDepth, "consensus_time_ns", consensusTime, "stats", fmt.Sprintf("%+v", allStats))
 
 	return Sample{Stats: *allStats, Items: sampleItems}, nil
+}
+
+// chunkInfo holds the metadata needed to group and read chunks by shard.
+type chunkInfo struct {
+	Address   swarm.Address
+	BatchID   []byte
+	ChunkType swarm.ChunkType
+	Location  sharky.Location
+}
+
+// sampleAccumulator is a thread-safe top-N accumulator for SampleItems,
+// ordered by TransformedAddress. It keeps at most SampleSize items.
+type sampleAccumulator struct {
+	mu    sync.Mutex
+	items []SampleItem
+}
+
+func newSampleAccumulator() *sampleAccumulator {
+	return &sampleAccumulator{items: make([]SampleItem, 0, SampleSize)}
+}
+
+func (sa *sampleAccumulator) insert(item SampleItem) {
+	sa.mu.Lock()
+	defer sa.mu.Unlock()
+
+	added := false
+	for i, sItem := range sa.items {
+		if le(item.TransformedAddress, sItem.TransformedAddress) {
+			sa.items = append(sa.items[:i+1], sa.items[i:]...)
+			sa.items[i] = item
+			added = true
+			break
+		} else if item.TransformedAddress.Compare(sItem.TransformedAddress) == 0 {
+			ch := swarm.NewChunk(item.ChunkAddress, item.ChunkData)
+			if _, err := soc.FromChunk(ch); err != nil {
+				sa.items[i] = item
+			}
+			return
+		}
+	}
+	if len(sa.items) > SampleSize {
+		sa.items = sa.items[:SampleSize]
+	}
+	if len(sa.items) < SampleSize && !added {
+		sa.items = append(sa.items, item)
+	}
+}
+
+func (sa *sampleAccumulator) isFull() bool {
+	sa.mu.Lock()
+	defer sa.mu.Unlock()
+	return len(sa.items) >= SampleSize
+}
+
+func (sa *sampleAccumulator) maxAddr() swarm.Address {
+	sa.mu.Lock()
+	defer sa.mu.Unlock()
+	if len(sa.items) > 0 {
+		return sa.items[len(sa.items)-1].TransformedAddress
+	}
+	return swarm.EmptyAddress
+}
+
+// ReserveSampleByShard is a shard-sequential variant of ReserveSample.
+// Instead of reading chunks in random order across all shards, it groups
+// qualifying chunks by shard and reads them in slot order within each shard.
+// This produces a sequential I/O pattern per shard, allowing OS readahead
+// to pull shard data into the page cache efficiently.
+func (db *DB) ReserveSampleByShard(
+	ctx context.Context,
+	anchor []byte,
+	committedDepth uint8,
+	consensusTime uint64,
+	minBatchBalance *big.Int,
+) (Sample, error) {
+
+	allStats := &SampleStats{}
+	t := time.Now()
+	workers := max(4, runtime.NumCPU())
+
+	defer func() {
+		duration := time.Since(t)
+		db.recordReserveSampleMetrics(duration, allStats, workers, nil)
+	}()
+
+	excludedBatchIDs, err := db.batchesBelowValue(minBatchBalance)
+	if err != nil {
+		db.logger.Error(err, "get batches below value")
+	}
+	allStats.BatchesBelowValueDuration = time.Since(t)
+
+	// Phase 1: Index scan, retrieval index lookup & grouping by shard.
+	shardBuckets, err := db.scanAndGroupByShard(anchor, committedDepth, excludedBatchIDs, allStats)
+	if err != nil {
+		return Sample{}, err
+	}
+
+	// Phase 2: Shard-sequential chunk loading, transform & sample assembly.
+	acc := newSampleAccumulator()
+	statsLock := sync.Mutex{}
+	prefixHasherFactory := func() hash.Hash {
+		return swarm.NewPrefixHasher(anchor)
+	}
+
+	g, ctx := errgroup.WithContext(ctx)
+	g.SetLimit(workers)
+	db.logger.Debug("reserve sampler by shard workers", "count", workers)
+
+	for _, bucket := range shardBuckets {
+		g.Go(func() error {
+			wstat := db.processShardBucket(ctx, bucket, acc, prefixHasherFactory, consensusTime)
+			statsLock.Lock()
+			allStats.add(wstat)
+			statsLock.Unlock()
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		allStats.TotalDuration = time.Since(t)
+		db.logger.Info("reserve sampler by shard finished with error", "err", err, "duration", time.Since(t), "storage_radius", committedDepth, "consensus_time_ns", consensusTime, "stats", fmt.Sprintf("%+v", allStats))
+		return Sample{}, fmt.Errorf("sampler: failed creating sample: %w", err)
+	}
+
+	allStats.TotalDuration = time.Since(t)
+	db.logger.Info("reserve sampler by shard finished", "duration", time.Since(t), "storage_radius", committedDepth, "consensus_time_ns", consensusTime, "stats", fmt.Sprintf("%+v", allStats))
+
+	return Sample{Stats: *allStats, Items: acc.items}, nil
+}
+
+// scanAndGroupByShard iterates reserve chunk index entries, looks up each
+// chunk's sharky location, groups them by shard, sorts by slot, then splits
+// into fixed-size buckets of at most maxChunksPerBucket entries. Each bucket
+// contains chunks from a single shard in slot order.
+func (db *DB) scanAndGroupByShard(
+	anchor []byte,
+	committedDepth uint8,
+	excludedBatchIDs map[string]struct{},
+	stats *SampleStats,
+) ([][]chunkInfo, error) {
+
+	phase1Start := time.Now()
+	perShard := make([][]chunkInfo, sharkyNoOfShards)
+	indexStore := db.storage.IndexStore()
+
+	err := db.reserve.IterateChunksItems(db.StorageRadius(), func(ch *reserve.ChunkBinItem) (bool, error) {
+		if swarm.Proximity(ch.Address.Bytes(), anchor) < committedDepth {
+			return false, nil
+		}
+		stats.TotalIterated++
+
+		if _, found := excludedBatchIDs[string(ch.BatchID)]; found {
+			stats.BelowBalanceIgnored++
+			return false, nil
+		}
+		if ch.ChunkType != swarm.ChunkTypeSingleOwner &&
+			ch.ChunkType != swarm.ChunkTypeContentAddressed {
+			stats.RogueChunk++
+			return false, nil
+		}
+
+		rIdx := &chunkstore.RetrievalIndexItem{Address: ch.Address}
+		if err := indexStore.Get(rIdx); err != nil {
+			stats.ChunkLoadFailed++
+			db.logger.Debug("failed looking up retrieval index", "chunk_address", ch.Address, "error", err)
+			return false, nil
+		}
+
+		shard := rIdx.Location.Shard
+		perShard[shard] = append(perShard[shard], chunkInfo{
+			Address:   ch.Address,
+			BatchID:   ch.BatchID,
+			ChunkType: ch.ChunkType,
+			Location:  rIdx.Location,
+		})
+		return false, nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("sampler: phase 1 iteration: %w", err)
+	}
+
+	// Sort each shard's chunks by slot, then split into bounded buckets.
+	var buckets [][]chunkInfo
+	for i := range perShard {
+		sort.Slice(perShard[i], func(a, b int) bool {
+			return perShard[i][a].Location.Slot < perShard[i][b].Location.Slot
+		})
+		for len(perShard[i]) > 0 {
+			end := min(len(perShard[i]), maxChunksPerBucket)
+			buckets = append(buckets, perShard[i][:end])
+			perShard[i] = perShard[i][end:]
+		}
+	}
+
+	stats.IterationDuration = time.Since(phase1Start)
+	return buckets, nil
+}
+
+// processShardBucket reads chunks for a single shard in slot order, computes
+// transformed addresses, validates stamps, and inserts qualifying items into
+// the accumulator. Returns per-worker stats.
+func (db *DB) processShardBucket(
+	ctx context.Context,
+	bucket []chunkInfo,
+	acc *sampleAccumulator,
+	prefixHasherFactory func() hash.Hash,
+	consensusTime uint64,
+) SampleStats {
+
+	wstat := SampleStats{}
+	hasher := bmt.NewHasher(prefixHasherFactory)
+
+	for _, info := range bucket {
+		select {
+		case <-ctx.Done():
+			return wstat
+		default:
+		}
+
+		chunkLoadStart := time.Now()
+		buf := make([]byte, info.Location.Length)
+		if err := db.storage.SharkyRead(ctx, info.Location, buf); err != nil {
+			wstat.ChunkLoadFailed++
+			db.logger.Debug("failed reading chunk from sharky", "chunk_address", info.Address, "error", err)
+			continue
+		}
+		ch := swarm.NewChunk(info.Address, buf)
+		wstat.ChunkLoadDuration += time.Since(chunkLoadStart)
+
+		taddrStart := time.Now()
+		taddr, err := transformedAddress(hasher, ch, info.ChunkType)
+		if err != nil {
+			db.logger.Debug("failed transforming address", "chunk_address", info.Address, "error", err)
+			continue
+		}
+		wstat.TaddrDuration += time.Since(taddrStart)
+
+		if acc.isFull() && !le(taddr, acc.maxAddr()) {
+			continue
+		}
+
+		stamp, err := chunkstamp.LoadWithBatchID(db.storage.IndexStore(), "reserve", info.Address, info.BatchID)
+		if err != nil {
+			wstat.StampLoadFailed++
+			db.logger.Debug("failed loading stamp", "chunk_address", info.Address, "error", err)
+			continue
+		}
+
+		if binary.BigEndian.Uint64(stamp.Timestamp()) > consensusTime {
+			wstat.NewIgnored++
+			continue
+		}
+
+		stampValidStart := time.Now()
+		if _, err := db.validStamp(ch.WithStamp(stamp)); err != nil {
+			wstat.InvalidStamp++
+			db.logger.Debug("invalid stamp for chunk", "chunk_address", ch.Address(), "error", err)
+			continue
+		}
+		wstat.ValidStampDuration += time.Since(stampValidStart)
+
+		acc.insert(SampleItem{
+			TransformedAddress: taddr,
+			ChunkAddress:       ch.Address(),
+			ChunkData:          ch.Data(),
+			Stamp:              postage.NewStamp(stamp.BatchID(), stamp.Index(), stamp.Timestamp(), stamp.Sig()),
+		})
+		wstat.SampleInserts++
+	}
+
+	return wstat
 }
 
 // less function uses the byte compare to check for lexicographic ordering

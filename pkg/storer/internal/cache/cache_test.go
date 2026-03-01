@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ethersphere/bee/v2/pkg/sharky"
 	storage "github.com/ethersphere/bee/v2/pkg/storage"
 	"github.com/ethersphere/bee/v2/pkg/storage/inmemchunkstore"
 	"github.com/ethersphere/bee/v2/pkg/storage/inmemstore"
@@ -621,6 +622,9 @@ func (t *inmemTrx) IndexStore() storage.IndexStore { return t.indexStore }
 func (t *inmemTrx) ChunkStore() storage.ChunkStore { return t.chunkStore }
 func (t *inmemTrx) Commit() error                  { return nil }
 
+func (t *inmemStorage) SharkyRead(_ context.Context, _ sharky.Location, _ []byte) error {
+	return fmt.Errorf("sharky read not supported in inmem storage")
+}
 func (t *inmemStorage) Close() error { return nil }
 func (t *inmemStorage) Run(ctx context.Context, f func(s transaction.Store) error) error {
 	trx, done := t.NewTransaction(ctx)

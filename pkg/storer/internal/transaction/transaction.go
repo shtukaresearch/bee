@@ -55,6 +55,8 @@ type Storage interface {
 	NewTransaction(context.Context) (Transaction, func())
 	Run(context.Context, func(Store) error) error
 	Close() error
+	// SharkyRead reads chunk data directly from sharky at the given location.
+	SharkyRead(context.Context, sharky.Location, []byte) error
 }
 
 type store struct {
@@ -117,6 +119,10 @@ func (s *store) NewTransaction(ctx context.Context) (Transaction, func()) {
 
 func (s *store) IndexStore() storage.Reader {
 	return &indexTrx{s.bstore, nil, s.metrics}
+}
+
+func (s *store) SharkyRead(ctx context.Context, loc sharky.Location, buf []byte) error {
+	return s.sharky.Read(ctx, loc, buf)
 }
 
 func (s *store) ChunkStore() storage.ReadOnlyChunkStore {

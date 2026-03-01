@@ -659,6 +659,11 @@ func (r *Reserve) Size() int {
 	return int(r.size.Load())
 }
 
+// AddSize adjusts the in-memory reserve size counter by delta.
+func (r *Reserve) AddSize(delta int64) {
+	r.size.Add(delta)
+}
+
 func (r *Reserve) Capacity() int {
 	return r.capacity
 }
