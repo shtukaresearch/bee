@@ -823,7 +823,7 @@ func BenchmarkReserveSample(b *testing.B) {
 		meta.TotalChunks, float64(meta.TotalChunks)*4096/float64(1<<30))
 
 	var (
-		committedDepth uint8 = 2
+		committedDepth uint8 = 9
 		anchor                = swarm.RandAddressAt(b, baseAddr, int(committedDepth)).Bytes()
 	)
 
